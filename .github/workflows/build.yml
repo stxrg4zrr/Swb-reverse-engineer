@@ -1,0 +1,45 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: "If 3+ activities, which two to keep (e.g. Main,Settings)"
+        required: false
+        default: ""
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: Self test
+        run: python swbrev.py selftest
+      - name: Install apktool
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq apktool
+      - name: Calibrate from real .swb (if present)
+        run: |
+          mkdir -p out
+          if [ -f input/real.swb ]; then
+            python swbrev.py inspect input/real.swb | tee out/inspect.txt
+            python swbrev.py profile input/real.swb -o out/profile.json
+          fi
+      - name: Convert
+        env:
+          IN_KEEP: ${{ inputs.keep }}
+        run: |
+          SRC="$(find . -maxdepth 2 -not -path './.git/*' \( -name '*.apk' -o -name '*.zip' \) -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+          if [ -z "$SRC" ]; then echo "No .zip/.apk found"; exit 0; fi
+          PROFILE=builtin
+          if [ -f out/profile.json ]; then PROFILE=out/profile.json; fi
+          ARGS=(convert "$SRC" -o out/project.swb --profile "$PROFILE" --dump)
+          if [ -n "$IN_KEEP" ]; then ARGS+=(--keep "$IN_KEEP"); fi
+          python swbrev.py "${ARGS[@]}"
+          cat out/project.report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swb-output
+          path: out/
