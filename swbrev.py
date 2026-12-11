@@ -505,4 +505,306 @@ def build(proj, profile, workspace_name=None):
                              "options": 1, "orientation": 0, "theme": 0}))
         beans, clicks = ([], [])
         if scr.layout_file:
-            b
+            beans, clicks = convert_layout(scr.layout_file, res, warnings, scr.short)
+        view_txt.append(f"@{key}.xml")
+        view_txt += [_j(b) for b in beans]
+        view_txt.append("")
+        for b in beans:
+            r = b["image"]["resName"]
+            if r != "NONE":
+                if r in drawables:
+                    used_images[r] = drawables[r]
+                else:
+                    warnings.append(f"{scr.short}: drawable '{r}' is not a bitmap, image unset")
+                    b["image"]["resName"] = "NONE"
+
+        ids = {b["id"] for b in beans}
+        types = {b["id"]: b["type"] for b in beans}
+        handlers, notes = extract_handlers(scr.source_file, ids)
+        warnings += [f"{scr.short}: {n}" for n in notes]
+        events, bodies = [], []
+        for vid, vtype, method in clicks:
+            body = handlers.get(vid) or (handlers.get(f"method:{method}") if method else None)
+            if body is None:
+                continue
+            events.append(_j({"eventName": "onClick", "eventType": 1, "targetId": vid,
+                              "targetType": types.get(vid, vtype)}))
+            bodies.append((vid, body))
+        for vid, body in handlers.items():  # listeners on non-button views
+            if not vid.startswith("method:") and vid not in {b for b, _ in bodies} and vid in ids:
+                events.append(_j({"eventName": "onClick", "eventType": 1, "targetId": vid,
+                                  "targetType": types[vid]}))
+                bodies.append((vid, body))
+        logic_txt += [f"@{key}.java_var", "", f"@{key}.java_components", "", f"@{key}.java_events"]
+        logic_txt += events + [""]
+        for vid, body in bodies:
+            logic_txt.append(f"@{key}.java_{vid}_onClick")
+            logic_txt.append(_j({"color": ADD_SOURCE, "id": "1", "nextBlock": -1,
+                                 "opCode": "addSourceDirectly", "parameters": [body],
+                                 "spec": "%s", "subStack1": -1, "subStack2": -1,
+                                 "type": " ", "typeName": ""}))
+            logic_txt.append("")
+
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    name = workspace_name or re.sub(r"\W", "", proj.package.split(".")[-1]) or "MyApp"
+    app_label = res.resolve(proj.app_name) or name
+    project = {
+        "sc_id": "601", "my_ws_name": name, "my_app_name": app_label,
+        "my_sc_pkg_name": proj.package, "my_sc_reg_dt": stamp,
+        "sc_ver_code": proj.version_code, "sc_ver_name": proj.version_name,
+        "sketchware_ver": 150, "custom_icon": False, "isIconAdaptive": False,
+        "color_accent": -49023, "color_primary": -14575885, "color_primary_dark": -15035278,
+        "color_control_highlight": 536870912, "color_control_normal": -14575885,
+    }
+    img_lines = ["@images"] + [_j({"resFullName": p.name, "resName": n, "resType": 1})
+                                for n, p in used_images.items()]
+    resource_txt = "\n".join(img_lines + ["", "@sounds", "", "@fonts", ""])
+    library_txt = "\n".join(
+        f"@{lib}\n" + _j({"useYn": "N", "reserved1": "", "reserved2": "", "reserved3": ""})
+        for lib in ("firebaseDB", "compat", "admob", "googleMap")) + "\n"
+
+    data = {
+        "project": _j(project),
+        "file": "\n".join(files_txt) + "\n@customview\n",
+        "view": "\n".join(view_txt),
+        "logic": "\n".join(logic_txt),
+        "resource": resource_txt,
+        "library": library_txt,
+    }
+
+    zbuf = BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+        for fname in profile["data_files"]:
+            raw = data[fname].encode("utf-8")
+            if profile.get("encrypt_data", True):
+                raw = encrypt(raw, profile["key"], profile["iv"])
+            z.writestr(profile["data_prefix"] + fname, raw)
+        for n, p in used_images.items():
+            z.write(p, profile["image_dir"] + p.name)
+    out = bytes.fromhex(profile.get("header_hex", "")) + zbuf.getvalue()
+    return out, warnings, data
+
+
+BUILTIN_PROFILE = {
+    "header_hex": "",
+    "data_prefix": "data/",
+    "encrypt_data": True,
+    "key": "sketchwaresecure",
+    "iv": "sketchwaresecure",
+    "image_dir": "resource/images/",
+    "sound_dir": "resource/sounds/",
+    "font_dir": "resource/fonts/",
+    "data_files": [
+        "project",
+        "file",
+        "view",
+        "logic",
+        "resource",
+        "library"
+    ]
+}
+
+
+def load_profile(path):
+    if path in (None, "", "builtin") or not Path(path).exists():
+        return dict(BUILTIN_PROFILE)
+    p = json.loads(Path(path).read_text())
+    return {k: v for k, v in p.items() if not k.startswith("_")}
+
+# ===== inspect_swb =====
+"""Inspect a REAL .swb and derive a profile from it."""
+
+
+DATA_NAMES = ["project", "file", "view", "logic", "resource", "library"]
+
+
+def _open(path):
+    raw = open(path, "rb").read()
+    off = raw.find(b"PK\x03\x04")
+    if off < 0:
+        raise SystemExit("No zip signature found inside this file; it is not a plain zip container. "
+                         "Send the first 64 bytes (hex) so the container can be identified.")
+    return raw[:off], zipfile.ZipFile(BytesIO(raw[off:]))
+
+
+def inspect(path, key="sketchwaresecure", iv="sketchwaresecure"):
+    header, z = _open(path)
+    lines = [f"header bytes before zip: {len(header)} ({header.hex() or '-'})"]
+    for info in z.infolist():
+        lines.append(f"{info.file_size:>9}  {info.filename}")
+    for info in z.infolist():
+        base = info.filename.rsplit("/", 1)[-1]
+        if base in DATA_NAMES:
+            blob = z.read(info)
+            try:
+                txt = decrypt(blob, key, iv).decode("utf-8", "replace")
+                state = "decrypted"
+            except Exception:
+                txt, state = blob.decode("utf-8", "replace"), "plain/unknown"
+            lines += ["", f"--- {info.filename} ({state}) ---", txt[:600]]
+    return "\n".join(lines)
+
+
+def make_profile(path, key="sketchwaresecure", iv="sketchwaresecure"):
+    header, z = _open(path)
+    names = z.namelist()
+    prefix, present = "", []
+    for n in names:
+        base = n.rsplit("/", 1)[-1]
+        if base in DATA_NAMES:
+            present.append(base)
+            prefix = n[: len(n) - len(base)]
+    if not present:
+        raise SystemExit("No project/file/view/logic/resource/library entries found; run `swbrev inspect` and share the listing.")
+    encrypted = True
+    sample = next(n for n in names if n.endswith("logic") or n.endswith("view"))
+    try:
+        decrypt(z.read(sample), key, iv)
+    except Exception:
+        encrypted = False
+    def dir_for(exts, default):
+        for n in names:
+            if n.lower().endswith(exts) and "/" in n:
+                return n.rsplit("/", 1)[0] + "/"
+        return default
+    return {"header_hex": header.hex(), "data_prefix": prefix, "encrypt_data": encrypted,
+            "key": key, "iv": iv, "image_dir": dir_for((".png", ".jpg", ".webp"), "resource/images/"),
+            "sound_dir": "resource/sounds/", "font_dir": "resource/fonts/", "data_files": present}
+
+# ===== cli =====
+
+
+DEFAULT_PROFILE = "builtin"
+
+
+def _materialize(src: Path, tmp: Path) -> Path:
+    if src.is_dir():
+        return src
+    if src.suffix == ".zip":
+        with zipfile.ZipFile(src) as z:
+            z.extractall(tmp)
+        return tmp
+    if src.suffix == ".apk":
+        if not shutil.which("apktool"):
+            raise SystemExit("APK input needs apktool on PATH (the GitHub workflow installs it).")
+        out = tmp / "apk"
+        subprocess.run(["apktool", "d", "-f", "-o", str(out), str(src)], check=True)
+        return out
+    raise SystemExit("Input must be a project folder, .zip, or .apk")
+
+
+def cmd_convert(a):
+    with tempfile.TemporaryDirectory() as t:
+        root = _materialize(Path(a.source), Path(t))
+        proj = scan(root, a.keep.split(",") if a.keep else None)
+        profile = load_profile(a.profile)
+        blob, warnings, data = build(proj, profile, a.name)
+        out = Path(a.output or f"{proj.package.split('.')[-1]}.swb")
+        out.write_bytes(blob)
+        report = out.with_suffix(".report.md")
+        lines = [f"# Conversion report: {out.name}", "",
+                 f"Package: `{proj.package}`", f"Screens: {', '.join(s.short for s in proj.screens)}", "",
+                 "## Warnings"] + ([f"- {w}" for w in warnings] or ["- none"])
+        if a.dump:
+            lines += ["", "## Plain-text data files"] + [f"### {k}\n```\n{v}\n```" for k, v in data.items()]
+        report.write_text("\n".join(lines) + "\n")
+        print(f"wrote {out} ({len(blob)} bytes) and {report.name}; {len(warnings)} warning(s)")
+
+
+def cmd_scan(a):
+    with tempfile.TemporaryDirectory() as t:
+        proj = scan(_materialize(Path(a.source), Path(t)), a.keep.split(",") if a.keep else None)
+        for s in proj.screens:
+            print(f"{'*' if s.launcher else ' '} {s.short:<24} layout={s.layout_name} src={s.source_file and s.source_file.name}")
+
+
+def cmd_inspect(a):
+    print(inspect(a.swb))
+
+
+def cmd_profile(a):
+    prof = make_profile(a.swb)
+    Path(a.output).write_text(json.dumps(prof, indent=2) + "\n")
+    print(f"wrote {a.output}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="swbrev", description="Android project (max 2 screens) -> Sketchware Pro .swb")
+    p.add_argument("--version", action="version", version="0.1.0")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("convert"); c.add_argument("source"); c.add_argument("-o", "--output")
+    c.add_argument("--profile", default=str(DEFAULT_PROFILE)); c.add_argument("--keep", help="Activities to keep, e.g. Main,Settings")
+    c.add_argument("--name", help="Sketchware project name"); c.add_argument("--dump", action="store_true", help="include decrypted data files in report")
+    c.set_defaults(fn=cmd_convert)
+    s = sub.add_parser("scan"); s.add_argument("source"); s.add_argument("--keep"); s.set_defaults(fn=cmd_scan)
+    i = sub.add_parser("inspect"); i.add_argument("swb"); i.set_defaults(fn=cmd_inspect)
+    pr = sub.add_parser("profile"); pr.add_argument("swb"); pr.add_argument("-o", "--output", default="profiles/mine.json"); pr.set_defaults(fn=cmd_profile)
+    st = sub.add_parser("selftest"); st.set_defaults(fn=cmd_selftest)
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+
+
+# ===== selftest =====
+SELF_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.app" android:versionCode="3" android:versionName="1.2">
+<application android:label="@string/app_name">
+<activity android:name=".MainActivity"><intent-filter><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+<activity android:name=".SecondActivity"/></application></manifest>"""
+SELF_MAIN = """<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="16dp">
+<TextView android:id="@+id/title" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/hello" android:textStyle="bold"/>
+<EditText android:id="@+id/input" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Type"/>
+<Button android:id="@+id/btnGo" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Go"/>
+<androidx.constraintlayout.widget.ConstraintLayout android:layout_width="match_parent" android:layout_height="40dp"/></LinearLayout>"""
+SELF_SECOND = """<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent"><TextView android:id="@+id/result" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Result"/></LinearLayout>"""
+SELF_JAVA = """package com.demo.app;
+public class MainActivity extends Activity {
+  private EditText etInput; private Button go;
+  protected void onCreate(Bundle b) { setContentView(R.layout.activity_main);
+    etInput = findViewById(R.id.input); go = (Button) findViewById(R.id.btnGo);
+    go.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+      if (etInput.getText().toString().isEmpty()) { etInput.setError("empty"); return; }
+      startActivity(new Intent(MainActivity.this, SecondActivity.class)); } });
+  } }"""
+
+
+def cmd_selftest(a):
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        m = t / "app/src/main"
+        (m / "res/layout").mkdir(parents=True); (m / "res/values").mkdir(parents=True)
+        (m / "java/com/demo/app").mkdir(parents=True)
+        (m / "AndroidManifest.xml").write_text(SELF_MANIFEST)
+        (m / "res/values/strings.xml").write_text('<resources><string name="app_name">Demo</string><string name="hello">Hello there</string></resources>')
+        (m / "res/layout/activity_main.xml").write_text(SELF_MAIN)
+        (m / "res/layout/activity_second.xml").write_text(SELF_SECOND)
+        (m / "java/com/demo/app/MainActivity.java").write_text(SELF_JAVA)
+        proj = scan(t)
+        assert [s.short for s in proj.screens] == ["MainActivity", "SecondActivity"]
+        prof = load_profile(None)
+        blob, warnings, data = build(proj, prof)
+        z = zipfile.ZipFile(BytesIO(blob))
+        view = decrypt(z.read("data/view"), prof["key"], prof["iv"]).decode()
+        logic = decrypt(z.read("data/logic"), prof["key"], prof["iv"]).decode()
+        assert "@main.xml" in view and "@second.xml" in view and "Hello there" in view
+        assert "@main.java_btnGo_onClick" in logic and "etInput" not in logic
+        assert any("ConstraintLayout" in w for w in warnings)
+        assert make_profile_from_bytes(blob)["data_prefix"] == "data/"
+        (m / "AndroidManifest.xml").write_text(SELF_MANIFEST.replace("</application>", '<activity android:name=".Third"/></application>'))
+        try:
+            scan(t, auto=False); raise AssertionError("3 screens should be rejected")
+        except SystemExit:
+            pass
+        assert len(scan(t).screens) == 2
+    print("selftest OK")
+
+
+def make_profile_from_bytes(blob):
+    with tempfile.NamedTemporaryFile(suffix=".swb", delete=False) as f:
+        f.write(blob)
+    return make_profile(f.name)
+
+
+if __name__ == "__main__":
+    main()
