@@ -282,13 +282,14 @@ def _new_bean(vid, vtype, parent, ptype, index):
                    "backgroundResource": "NONE", "foregroundColor": 0},
         "text": {"text": "", "textSize": 12, "textColor": 0xFF000000 - (1 << 32),
                  "textType": 0, "hint": "", "hintColor": 0xFF607D8B - (1 << 32),
-                 "lines": 0, "singleLine": 0, "imeOption": 0, "inputType": 1, "textFont": "default_font"},
+                 "line": 0, "singleLine": 0, "imeOption": 0, "inputType": 1, "textFont": "default_font"},
         "image": {"resName": "NONE", "rotate": 0, "scaleType": "CENTER"},
         "enabled": 1, "clickable": 1, "checked": 0, "alpha": 1.0, "translationX": 0.0,
         "translationY": 0.0, "scaleX": 1.0, "scaleY": 1.0, "spinnerMode": 1,
-        "choiceMode": 0, "convert": "", "injectHandler": "", "customView": "",
+        "choiceMode": 0, "convert": "", "inject": "", "customView": "", "preIndex": 0, "preParentType": 0,
+        "parentAttributes": {},
         "adSize": "", "adUnitId": "", "firstDayOfWeek": 1, "dividerHeight": 1,
-        "pivotX": 0.0, "pivotY": 0.0, "max": 100, "progress": 0, "indeterminate": False,
+        "pivotX": 0.0, "pivotY": 0.0, "max": 100, "progress": 0, "indeterminate": "false",
         "progressStyle": "?android:progressBarStyle", "cardCornerRadius": 0, "cardElevation": 0,
         "cardPreventCornerOverlap": False, "cardUseCompatPadding": False,
         "layoutMargin": 0, "cardBackgroundColor": 0,
@@ -367,7 +368,7 @@ def convert_layout(xml_path, res, warnings, screen_name):
         style = g("textStyle") or ""
         T["textType"] = 2 if "bold" in style and "italic" in style else 1 if "bold" in style else 2 if "italic" in style else 0
         T["singleLine"] = 1 if g("singleLine") == "true" or g("maxLines") == "1" else 0
-        T["lines"] = int(g("lines") or 0)
+        T["line"] = int(g("lines") or 0)
         src = g("src") or el.get("{http://schemas.android.com/apk/res-auto}srcCompat")
         if src and src.startswith("@drawable/") or (src and src.startswith("@mipmap/")):
             b["image"]["resName"] = src.split("/")[-1]
@@ -502,7 +503,7 @@ def build(proj, profile, workspace_name=None):
     for i, scr in enumerate(proj.screens):
         key = _screen_key(scr, i)
         files_txt.append(_j({"fileName": key, "fileType": 0, "keyboardSetting": 0,
-                             "options": 1, "orientation": 0, "theme": 0}))
+                             "options": 1, "orientation": 0, "theme": -1}))
         beans, clicks = ([], [])
         if scr.layout_file:
             beans, clicks = convert_layout(scr.layout_file, res, warnings, scr.short)
@@ -560,8 +561,9 @@ def build(proj, profile, workspace_name=None):
                                 for n, p in used_images.items()]
     resource_txt = "\n".join(img_lines + ["", "@sounds", "", "@fonts", ""])
     library_txt = "\n".join(
-        f"@{lib}\n" + _j({"useYn": "N", "reserved1": "", "reserved2": "", "reserved3": ""})
-        for lib in ("firebaseDB", "compat", "admob", "googleMap")) + "\n"
+        f"@{lib}\n" + _j({"adUnits": [], "appId": "", "configurations": {}, "data": "", "libType": n,
+                           "reserved1": "", "reserved2": "", "reserved3": "", "testDevices": [], "useYn": "N"})
+        for n, lib in enumerate(("firebaseDB", "compat", "admob", "googleMap"))) + "\n"
 
     data = {
         "project": _j(project),
@@ -573,14 +575,24 @@ def build(proj, profile, workspace_name=None):
     }
 
     zbuf = BytesIO()
+    enc = profile.get("encrypt_data", True)
+
+    def blob(txt):
+        raw = txt.encode("utf-8")
+        return encrypt(raw, profile["key"], profile["iv"]) if enc else raw
+
     with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
-        for fname in profile["data_files"]:
-            raw = data[fname].encode("utf-8")
-            if profile.get("encrypt_data", True):
-                raw = encrypt(raw, profile["key"], profile["iv"])
-            z.writestr(profile["data_prefix"] + fname, raw)
+        # layout copied from a real Sketchware Pro backup
+        z.writestr("data/project_config", '{"enable_viewbinding":"true","xml_command":"true"}')
+        for fname in ("file", "view", "logic", "resource", "library"):
+            z.writestr("data/" + fname, blob(data[fname]))
+        z.writestr("data/custom_blocks", "[]")
+        for d in ("fonts", "sounds", "images"):
+            z.writestr(f"resources/{d}/.nomedia", b"")
+        z.writestr("resources/icons/icon.png", b"")
         for n, p in used_images.items():
-            z.write(p, profile["image_dir"] + p.name)
+            z.write(p, "resources/images/" + p.name)
+        z.writestr("project", blob(data["project"]))
     out = bytes.fromhex(profile.get("header_hex", "")) + zbuf.getvalue()
     return out, warnings, data
 
@@ -591,9 +603,9 @@ BUILTIN_PROFILE = {
     "encrypt_data": True,
     "key": "sketchwaresecure",
     "iv": "sketchwaresecure",
-    "image_dir": "resource/images/",
-    "sound_dir": "resource/sounds/",
-    "font_dir": "resource/fonts/",
+    "image_dir": "resources/images/",
+    "sound_dir": "resources/sounds/",
+    "font_dir": "resources/fonts/",
     "data_files": [
         "project",
         "file",
@@ -651,9 +663,11 @@ def make_profile(path, key="sketchwaresecure", iv="sketchwaresecure"):
     prefix, present = "", []
     for n in names:
         base = n.rsplit("/", 1)[-1]
-        if base in DATA_NAMES:
+        if base in DATA_NAMES and n.startswith("data/"):
             present.append(base)
-            prefix = n[: len(n) - len(base)]
+            prefix = "data/"
+        elif n == "project":
+            present.append("project")
     if not present:
         raise SystemExit("No project/file/view/logic/resource/library entries found; run `swbrev inspect` and share the listing.")
     encrypted = True
@@ -668,8 +682,8 @@ def make_profile(path, key="sketchwaresecure", iv="sketchwaresecure"):
                 return n.rsplit("/", 1)[0] + "/"
         return default
     return {"header_hex": header.hex(), "data_prefix": prefix, "encrypt_data": encrypted,
-            "key": key, "iv": iv, "image_dir": dir_for((".png", ".jpg", ".webp"), "resource/images/"),
-            "sound_dir": "resource/sounds/", "font_dir": "resource/fonts/", "data_files": present}
+            "key": key, "iv": iv, "image_dir": "resources/images/",
+            "sound_dir": "resources/sounds/", "font_dir": "resources/fonts/", "data_files": present}
 
 # ===== cli =====
 
