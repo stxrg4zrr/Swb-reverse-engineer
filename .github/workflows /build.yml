@@ -3,7 +3,6 @@ name: build
 # Optional: upload a backup from your own Sketchware Pro as input/real.swb to calibrate (adds profile.json + inspect.txt).
 on:
   push:
-    paths: ["input/**", "*.apk", "*.zip", "swbrev.py", ".github/workflows/build.yml"]
   workflow_dispatch:
     inputs:
       keep:
@@ -35,7 +34,7 @@ jobs:
         env:
           IN_KEEP: ${{ inputs.keep }}
         run: |
-          SRC="$(ls -t input/*.zip input/*.apk *.zip *.apk 2>/dev/null | head -n1 || true)"
+          SRC="$(find . -maxdepth 2 -not -path './.git/*' \( -name '*.apk' -o -name '*.zip' \) -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
           if [ -z "$SRC" ]; then echo "No .zip/.apk found in input/ or the repo root, skipping convert"; exit 0; fi
           PROFILE=builtin
           if [ -f out/profile.json ]; then PROFILE=out/profile.json; elif [ -f profile.json ]; then PROFILE=profile.json; fi
